@@ -1,6 +1,7 @@
 # FATES ⎊
 
 [![CI](https://github.com/Luciano-Sparti/FATES/actions/workflows/ci.yml/badge.svg)](https://github.com/Luciano-Sparti/FATES/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/luciano-sparti/FATES/badge)](https://scorecard.dev/viewer/?uri=github.com/luciano-sparti/FATES)
 [![crates.io](https://img.shields.io/crates/v/fates-cli)](https://crates.io/crates/fates-cli)
 ![Made with Rust](https://img.shields.io/badge/Made%20with-Rust-000000?logo=rust&logoColor=white)
 ![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS-lightgrey)
@@ -718,6 +719,28 @@ FATES is young and contributions are welcome — bug reports, docs, and especial
 2. `cargo build` to try it locally; `./demo.sh` for a self-contained tour of every command.
 3. Keep `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` clean — CI enforces both.
 4. Open a PR against `master`.
+
+## Supply Chain & Release Verification
+
+Every tagged release (`v*`) is built in hardened GitHub Actions runners with SHA-pinned actions, least-privilege tokens, `cargo-deny` / Gitleaks gates, and ships with verifiable supply-chain artifacts:
+
+- **SLSA Build Provenance & SPDX SBOM Attestations** (GitHub Artifact Attestations)
+- **Keyless Sigstore Cosign Bundles** (`.sigstore.json`) for release binaries and `SHA256SUMS`
+- **Continuous OpenSSF Scorecard** monitoring
+
+```bash
+# Verify GitHub SLSA provenance & SBOM attestation
+gh attestation verify fates-linux-x86_64 --owner luciano-sparti
+
+# Verify keyless Sigstore Cosign bundle
+cosign verify-blob \
+  --bundle fates-linux-x86_64.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github.com/luciano-sparti/FATES/.github/workflows/release.yml@refs/tags/v" \
+  fates-linux-x86_64
+```
+
+To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ## License
 
