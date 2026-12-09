@@ -86,7 +86,7 @@ impl Config {
         let content = fs::read_to_string(path).map_err(|e| {
             Error::command(format!("Failed to load config '{}': {}", path.display(), e))
         })?;
-        let config: Config = serde_yaml::from_str(&content).map_err(|e| {
+        let config: Config = serde_yaml_ng::from_str(&content).map_err(|e| {
             Error::command(format!(
                 "Failed to parse config '{}': {}",
                 path.display(),
@@ -315,7 +315,7 @@ services:
     depends_on:
       - database: healthy
 "#;
-        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(cfg.version.as_deref(), Some("2"));
         assert!(cfg.groups.contains_key("database"));
         assert!(cfg.groups.contains_key("api"));
