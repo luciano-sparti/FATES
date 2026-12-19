@@ -16,9 +16,31 @@ use std::time::Duration;
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
-/// Absolute path to the compiled debug binary.
+/// Absolute path to the compiled binary provided by Cargo.
 fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/fates")
+    PathBuf::from(env!("CARGO_BIN_EXE_fates"))
+}
+
+/// Returns `true` if `pid` is alive and not a zombie (containers without a
+/// subreaper can leave exited children briefly in `Z` state where `kill -0`
+/// still returns 0).
+fn pid_is_alive(pid: u32) -> bool {
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !alive {
+        return false;
+    }
+    let stat_path = format!("/proc/{}/stat", pid);
+    if let Ok(stat) = fs::read_to_string(stat_path)
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'))
+    {
+        return false;
+    }
+    true
 }
 
 /// An isolated state directory for one test, with a helper to run `fates`.
@@ -92,6 +114,8 @@ fn help_lists_aliases() {
         ("logs", "log"),
         ("reel", "rotate"),
         ("respin", "restart"),
+        ("check", "validate"),
+        ("unspin", "rm"),
     ] {
         let expected = format!("[aliases: {}]", alias);
         // clap renders `cmd ... [aliases: alias]`; just require both tokens near each other
@@ -986,21 +1010,15 @@ fn respin_stops_and_starts_group() {
         "unexpected log content"
     );
 
-    // The old process must actually be gone.
-    let alive = Command::new("kill")
-        .args(["-0", &pid1.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(!alive, "old process {} should be stopped", pid1);
+    // The old process must actually be gone (not running).
+    assert!(
+        !pid_is_alive(pid1),
+        "old process {} should be stopped",
+        pid1
+    );
 
     // And the new one is alive.
-    let alive2 = Command::new("kill")
-        .args(["-0", &pid2.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(alive2, "new process {} should be running", pid2);
+    assert!(pid_is_alive(pid2), "new process {} should be running", pid2);
 }
 
 #[test]
@@ -1257,12 +1275,10 @@ fn stop_alias_behaves_like_cut() {
         env.pid_of(group).is_none(),
         "stop alias should clear the PID from state"
     );
-    let alive = Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(!alive, "stop alias should terminate the process");
+    assert!(
+        !pid_is_alive(pid),
+        "stop alias should terminate the process"
+    );
 }
 
 #[test]
@@ -1372,6 +1388,332 @@ groups:
     );
 
     let _ = env.run(&["--config", &cfg_str, "cut", "--all", "--force"]);
+}
+
+// ─── v0.3.0 features ───────────────────────────────────────────────────────
+
+#[test]
+fn check_command_validates_and_detects_cycles() {
+    let env = TestEnv::new();
+    let valid_cfg = env.config(
+        r#"
+groups:
+  db:
+    cmd: "sleep 60"
+  api:
+    cmd: "sleep 60"
+    depends:
+      - name: db
+        condition: healthy
+  web:
+    cmd: "sleep 60"
+    depends: [api]
+"#,
+    );
+    let cfg_str = valid_cfg.to_string_lossy();
+    let (stdout, stderr, code) = env.run(&["--config", &cfg_str, "check"]);
+    assert_eq!(code, 0, "check should succeed: {}", stderr);
+    assert!(stdout.contains("db -> api -> web"), "stdout: {}", stdout);
+
+    let (json_out, _, code) = env.run(&["--config", &cfg_str, "validate", "--json"]);
+    assert_eq!(code, 0);
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(
+        parsed["startup_order"],
+        serde_json::json!(["db", "api", "web"])
+    );
+
+    // Multi-node cycle must be rejected
+    let cyclic_cfg = env.config(
+        r#"
+groups:
+  a:
+    cmd: "sleep 1"
+    depends: [b]
+  b:
+    cmd: "sleep 1"
+    depends: [c]
+  c:
+    cmd: "sleep 1"
+    depends: [a]
+"#,
+    );
+    let cyclic_str = cyclic_cfg.to_string_lossy();
+    let (_, stderr, code) = env.run(&["--config", &cyclic_str, "check"]);
+    assert_ne!(code, 0, "cycle must fail check");
+    assert!(
+        stderr.contains("Dependency cycle"),
+        "expected cycle error, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn env_file_loading_and_precedence() {
+    let env = TestEnv::new();
+    fs::write(
+        env.dir.join("base.env"),
+        "# base env\nFROM_FILE=hello_file\nOVERRIDE_ME=from_file\n",
+    )
+    .unwrap();
+    let cfg = env.config(
+        r#"
+groups:
+  svc:
+    cmd: "sh -c 'echo $FROM_FILE:$OVERRIDE_ME'"
+    env_file: "base.env"
+    env:
+      OVERRIDE_ME: "from_inline"
+"#,
+    );
+    let cfg_str = cfg.to_string_lossy();
+    let (_, stderr, code) = env.run(&["--config", &cfg_str, "draw", "--all"]);
+    assert_eq!(code, 0, "draw failed: {}", stderr);
+    thread::sleep(Duration::from_millis(300));
+
+    let log = env.log("svc");
+    assert!(
+        log.contains("hello_file:from_inline"),
+        "expected inline env to override env_file, got: {}",
+        log
+    );
+}
+
+#[test]
+fn supervisor_auto_restarts_on_failure_and_stops_cleanly() {
+    let env = TestEnv::new();
+    let counter_file = env.dir.join("restarts.count");
+    let script_path = env.dir.join("flaky.sh");
+
+    // Script increments a counter and fails twice, then stays alive on run 3
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nc=$(cat \"{f}\" 2>/dev/null || echo 0)\nc=$((c+1))\necho \"$c\" > \"{f}\"\necho \"run_$c\"\nif [ \"$c\" -lt 3 ]; then exit 1; fi\nsleep 30\n",
+            f = counter_file.display()
+        ),
+    )
+    .unwrap();
+    let cfg = env.config(&format!(
+        r#"
+groups:
+  flaky:
+    cmd: "sh {}"
+    restart_policy:
+      condition: on_failure
+      max_retries: 4
+      backoff_ms: 50
+"#,
+        script_path.display()
+    ));
+    let cfg_str = cfg.to_string_lossy();
+    let (_, stderr, code) = env.run(&["--config", &cfg_str, "draw", "--all"]);
+    assert_eq!(code, 0, "draw failed: {}", stderr);
+
+    // Wait up to 3s for supervisor to restart twice and reach run 3
+    for _ in 0..60 {
+        if fs::read_to_string(&counter_file).unwrap_or_default().trim() == "3" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(&counter_file).unwrap_or_default().trim(),
+        "3",
+        "supervisor should have restarted flaky service twice. log: {}",
+        env.log("flaky")
+    );
+
+    // Omen --json should show RUNNING, supervisor_pid, and restart_count >= 2
+    let (omen_json, stderr, code) = env.run(&["--config", &cfg_str, "omen", "flaky", "--json"]);
+    assert_eq!(code, 0, "omen --json failed: {}", stderr);
+    let v: serde_json::Value = serde_json::from_str(&omen_json).unwrap();
+    assert_eq!(v["status"], "RUNNING");
+    assert!(
+        v["supervisor_pid"].is_u64(),
+        "expected supervisor_pid in {}",
+        omen_json
+    );
+    assert!(
+        v["restart_count"].as_u64().unwrap_or(0) >= 2,
+        "expected restart_count >= 2 in {}",
+        omen_json
+    );
+
+    // Cut must cleanly terminate both supervisor and child
+    let (_, stderr, code) = env.run(&["--config", &cfg_str, "cut", "flaky"]);
+    assert_eq!(code, 0, "cut supervised failed: {}", stderr);
+    assert!(env.pid_of("flaky").is_none());
+}
+
+#[test]
+fn stop_grace_period_ms_is_honored() {
+    let env = TestEnv::new();
+    let script_path = env.dir.join("stubborn.sh");
+    fs::write(
+        &script_path,
+        "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 0.2; done\n",
+    )
+    .unwrap();
+    // Trap SIGTERM so graceful shutdown must escalate to SIGKILL after grace_ms
+    let cfg = env.config(&format!(
+        r#"
+groups:
+  stubborn:
+    cmd: "sh {}"
+    stop_grace_period_ms: 250
+"#,
+        script_path.display()
+    ));
+    let cfg_str = cfg.to_string_lossy();
+    let (_, stderr, code) = env.run(&["--config", &cfg_str, "draw", "--all"]);
+    assert_eq!(code, 0, "draw failed: {}", stderr);
+    thread::sleep(Duration::from_millis(200));
+
+    let start = std::time::Instant::now();
+    let (stdout, stderr, code) = env.run(&["--config", &cfg_str, "cut", "stubborn"]);
+    let elapsed = start.elapsed();
+    assert_eq!(code, 0, "cut failed: {}", stderr);
+    assert!(
+        stdout.contains("SIGKILL"),
+        "expected grace escalation to SIGKILL: {}",
+        stdout
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected custom 250ms grace period instead of 5s default; took {:?}",
+        elapsed
+    );
+}
+
+#[test]
+fn unspin_removes_stopped_groups_and_logs() {
+    let env = TestEnv::new();
+    env.run(&["spin", "done_job", "--", "echo", "finished"]);
+    env.run(&["draw", "done_job"]);
+    env.run(&["spin", "live_job", "--", "sleep", "60"]);
+    env.run(&["draw", "live_job"]);
+    thread::sleep(Duration::from_millis(300));
+
+    // Refuses to unspin a running group without --force
+    let (_, stderr, code) = env.run(&["unspin", "live_job"]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("still running"), "stderr: {}", stderr);
+
+    // --stopped --logs removes done_job and its log, leaves live_job intact
+    let (stdout, stderr, code) = env.run(&["rm", "--stopped", "--logs"]);
+    assert_eq!(code, 0, "rm --stopped failed: {}", stderr);
+    assert!(stdout.contains("done_job"), "stdout: {}", stdout);
+    assert!(
+        !env.dir.join("done_job.log").exists(),
+        "log should be deleted"
+    );
+
+    let (loom_out, _, _) = env.run(&["loom"]);
+    assert!(!loom_out.contains("done_job"));
+    assert!(loom_out.contains("live_job"));
+
+    // --all --force cleans up everything
+    let (_, stderr, code) = env.run(&["unspin", "--all", "--force", "--logs"]);
+    assert_eq!(code, 0, "unspin --all --force failed: {}", stderr);
+    let (loom_out, _, _) = env.run(&["loom"]);
+    assert!(loom_out.contains("No process groups"));
+}
+
+#[test]
+fn respin_all_stops_in_reverse_and_starts_in_forward_order() {
+    let env = TestEnv::new();
+    let cfg = env.config(
+        r#"
+groups:
+  db:
+    cmd: "sleep 60"
+  api:
+    cmd: "sleep 60"
+    depends: [db]
+  web:
+    cmd: "sleep 60"
+    depends: [api]
+"#,
+    );
+    let cfg_str = cfg.to_string_lossy();
+    let (_, stderr, code) = env.run(&["--config", &cfg_str, "draw", "--all"]);
+    assert_eq!(code, 0, "draw --all failed: {}", stderr);
+    thread::sleep(Duration::from_millis(200));
+
+    let (stdout, stderr, code) = env.run(&["--config", &cfg_str, "respin", "--all"]);
+    assert_eq!(code, 0, "respin --all failed: {}", stderr);
+
+    let cut_web = stdout.find("Cutting thread 'web'").unwrap();
+    let cut_api = stdout.find("Cutting thread 'api'").unwrap();
+    let cut_db = stdout.find("Cutting thread 'db'").unwrap();
+    let draw_db = stdout.find("Drawing thread 'db'").unwrap();
+    let draw_api = stdout.find("Drawing thread 'api'").unwrap();
+    let draw_web = stdout.find("Drawing thread 'web'").unwrap();
+
+    assert!(
+        cut_web < cut_api && cut_api < cut_db,
+        "stop order wrong:\n{}",
+        stdout
+    );
+    assert!(
+        cut_db < draw_db,
+        "must finish stopping before starting:\n{}",
+        stdout
+    );
+    assert!(
+        draw_db < draw_api && draw_api < draw_web,
+        "start order wrong:\n{}",
+        stdout
+    );
+
+    let _ = env.run(&["--config", &cfg_str, "cut", "--all", "--force"]);
+}
+
+#[test]
+fn logs_short_a_and_follow_tail_zero_work() {
+    use std::io::Read;
+
+    let env = TestEnv::new();
+    env.run(&[
+        "spin",
+        "s1",
+        "--",
+        "sh",
+        "-c",
+        "echo old_line; sleep 0.6; echo new_line; sleep 30",
+    ]);
+    env.run(&["draw", "s1"]);
+    thread::sleep(Duration::from_millis(250));
+
+    // -a short flag works
+    let (stdout, stderr, code) = env.run(&["logs", "-a"]);
+    assert_eq!(code, 0, "logs -a failed: {}", stderr);
+    assert!(stdout.contains("old_line"), "stdout: {}", stdout);
+
+    // --follow --tail 0 must seek to EOF and NOT replay old_line
+    let mut child = Command::new(bin())
+        .env("FATES_STATE_DIR", env.dir.as_path())
+        .args(["logs", "s1", "--follow", "--tail", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(900));
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut buf = String::new();
+    let _ = child.stdout.take().unwrap().read_to_string(&mut buf);
+    assert!(buf.contains("new_line"), "should stream new_line: {}", buf);
+    assert!(
+        !buf.contains("old_line"),
+        "tail 0 must not replay old_line: {}",
+        buf
+    );
+
+    let _ = env.run(&["cut", "s1", "--force"]);
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────

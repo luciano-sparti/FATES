@@ -1,14 +1,20 @@
 use crate::error::Error;
 use crate::health::{HealthCheckConfig, RestartPolicyConfig};
+use crate::shell;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum DependencySpec {
     Simple(String),
+    Detailed {
+        name: String,
+        #[serde(default)]
+        condition: Option<String>,
+    },
     Conditional(HashMap<String, String>),
 }
 
@@ -16,6 +22,7 @@ impl DependencySpec {
     pub fn name(&self) -> String {
         match self {
             DependencySpec::Simple(s) => s.clone(),
+            DependencySpec::Detailed { name, .. } => name.clone(),
             DependencySpec::Conditional(map) => map.keys().next().cloned().unwrap_or_default(),
         }
     }
@@ -23,7 +30,24 @@ impl DependencySpec {
     pub fn condition(&self) -> Option<String> {
         match self {
             DependencySpec::Simple(_) => None,
+            DependencySpec::Detailed { condition, .. } => condition.clone(),
             DependencySpec::Conditional(map) => map.values().next().cloned(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum EnvFileSpec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl EnvFileSpec {
+    pub fn paths(&self) -> Vec<&str> {
+        match self {
+            EnvFileSpec::Single(p) => vec![p.as_str()],
+            EnvFileSpec::Multiple(ps) => ps.iter().map(|s| s.as_str()).collect(),
         }
     }
 }
@@ -44,15 +68,78 @@ pub struct GroupConfig {
     #[serde(default, alias = "depends_on")]
     pub depends: Vec<DependencySpec>,
     /// Environment variables set for this group's process. Also consulted when
-    /// expanding `$VAR` in `cmd` and `cwd`.
+    /// expanding `$VAR` in `cmd` and `cwd`. Takes precedence over `env_file`.
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// One or more `.env` files loaded relative to the config file directory.
+    #[serde(default)]
+    pub env_file: Option<EnvFileSpec>,
     #[serde(default)]
     pub healthcheck: Option<HealthCheckConfig>,
     #[serde(default)]
     pub restart_policy: Option<RestartPolicyConfig>,
     #[serde(default)]
     pub stop_grace_period_ms: Option<u64>,
+}
+
+/// Validates that a group name cannot escape the state/log directory.
+pub fn validate_group_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("Group name must not be empty.".to_string());
+    }
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return Err(format!(
+            "Group '{}': invalid name (must not contain path separators or '..').",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a `.env` file into key/value pairs. Supports blank lines, `#` comments,
+/// optional `export ` prefixes, and matching surrounding single/double quotes.
+pub fn parse_env_file(content: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = val.trim();
+        let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        map.insert(key.to_string(), unquoted.to_string());
+    }
+    map
+}
+
+fn resolve_env_file_path(raw: &str, config_dir: &Path) -> PathBuf {
+    let expanded = shell::expand_tilde(raw);
+    let p = PathBuf::from(expanded);
+    if p.is_absolute() {
+        p
+    } else {
+        config_dir.join(p)
+    }
 }
 
 impl GroupConfig {
@@ -71,6 +158,29 @@ impl GroupConfig {
                     .map(|cond| cond.eq_ignore_ascii_case("healthy"))
                     .unwrap_or(false)
         })
+    }
+
+    /// Merges `env_file` entries (in declaration order) with inline `env:`,
+    /// giving inline `env:` highest precedence over `env_file` and process env.
+    pub fn resolved_env(&self, config_dir: &Path) -> Result<HashMap<String, String>, Error> {
+        let mut merged = HashMap::new();
+        if let Some(ref spec) = self.env_file {
+            for raw_path in spec.paths() {
+                let full_path = resolve_env_file_path(raw_path, config_dir);
+                let content = fs::read_to_string(&full_path).map_err(|e| {
+                    Error::command(format!(
+                        "Failed to read env_file '{}': {}",
+                        full_path.display(),
+                        e
+                    ))
+                })?;
+                merged.extend(parse_env_file(&content));
+            }
+        }
+        for (k, v) in &self.env {
+            merged.insert(k.clone(), v.clone());
+        }
+        Ok(merged)
     }
 }
 
@@ -97,10 +207,24 @@ impl Config {
     }
 
     /// Validate the config and return a list of human-readable errors.
+    #[cfg(test)]
     pub fn validate(&self) -> Vec<String> {
-        let mut errors = Vec::new();
+        self.validate_with_dir(None)
+    }
 
-        for (name, group) in &self.groups {
+    /// Validate the config, optionally verifying relative `env_file` paths
+    /// against `config_dir`.
+    pub fn validate_with_dir(&self, config_dir: Option<&Path>) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut names: Vec<&String> = self.groups.keys().collect();
+        names.sort();
+
+        for name in &names {
+            let group = &self.groups[*name];
+            if let Err(e) = validate_group_name(name) {
+                errors.push(e);
+            }
+
             // Check cmd is not empty
             if group.cmd.trim().is_empty() {
                 errors.push(format!("Group '{}': 'cmd' must not be empty.", name));
@@ -121,6 +245,122 @@ impl Config {
             // Check for self-dependency
             if dep_names.contains(name) {
                 errors.push(format!("Group '{}': depends on itself.", name));
+            }
+
+            // Validate restart policy condition
+            if let Some(ref rp) = group.restart_policy {
+                let cond = rp.condition.to_lowercase();
+                if !matches!(cond.as_str(), "always" | "on_failure" | "never") {
+                    errors.push(format!(
+                        "Group '{}': invalid restart_policy.condition '{}' (expected 'always', 'on_failure', or 'never').",
+                        name, rp.condition
+                    ));
+                }
+            }
+
+            // Validate healthcheck settings
+            if let Some(ref hc) = group.healthcheck {
+                let has_probe = hc.tcp.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || hc.http.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || hc.exec_cmd.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_probe {
+                    errors.push(format!(
+                        "Group '{}': healthcheck must specify at least one of 'tcp', 'http', or 'exec_cmd'.",
+                        name
+                    ));
+                }
+                if hc.interval_ms == 0 {
+                    errors.push(format!(
+                        "Group '{}': healthcheck.interval_ms must be greater than 0.",
+                        name
+                    ));
+                }
+                if hc.timeout_ms == 0 {
+                    errors.push(format!(
+                        "Group '{}': healthcheck.timeout_ms must be greater than 0.",
+                        name
+                    ));
+                }
+            }
+
+            // Validate env_file paths when config_dir is known
+            if let (Some(dir), Some(spec)) = (config_dir, &group.env_file) {
+                for raw in spec.paths() {
+                    let resolved = resolve_env_file_path(raw, dir);
+                    if !resolved.exists() {
+                        errors.push(format!(
+                            "Group '{}': env_file '{}' does not exist.",
+                            name,
+                            resolved.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Detect multi-node dependency cycles using 3-color DFS
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Color {
+            White,
+            Gray,
+            Black,
+        }
+        let mut color: HashMap<&str, Color> =
+            names.iter().map(|n| (n.as_str(), Color::White)).collect();
+        let mut stack: Vec<&str> = Vec::new();
+        let mut reported_cycles: HashSet<String> = HashSet::new();
+
+        fn dfs<'a>(
+            node: &'a str,
+            cfg: &'a Config,
+            color: &mut HashMap<&'a str, Color>,
+            stack: &mut Vec<&'a str>,
+            reported: &mut HashSet<String>,
+            errors: &mut Vec<String>,
+        ) {
+            color.insert(node, Color::Gray);
+            stack.push(node);
+
+            if let Some(group) = cfg.groups.get(node) {
+                for dep in group.depends_names() {
+                    if dep == node {
+                        continue; // already reported as self-dependency
+                    }
+                    let Some((dep_key, _)) = cfg.groups.get_key_value(&dep) else {
+                        continue;
+                    };
+                    let dep_str = dep_key.as_str();
+                    match color.get(dep_str).copied().unwrap_or(Color::White) {
+                        Color::White => dfs(dep_str, cfg, color, stack, reported, errors),
+                        Color::Gray => {
+                            if let Some(pos) = stack.iter().position(|&n| n == dep_str) {
+                                let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                                cycle.push(dep_str);
+                                let key = cycle.join(" -> ");
+                                if reported.insert(key.clone()) {
+                                    errors.push(format!("Dependency cycle detected: {}", key));
+                                }
+                            }
+                        }
+                        Color::Black => {}
+                    }
+                }
+            }
+
+            stack.pop();
+            color.insert(node, Color::Black);
+        }
+
+        for name in &names {
+            if color.get(name.as_str()) == Some(&Color::White) {
+                dfs(
+                    name.as_str(),
+                    self,
+                    &mut color,
+                    &mut stack,
+                    &mut reported_cycles,
+                    &mut errors,
+                );
             }
         }
 
@@ -149,22 +389,29 @@ impl Config {
             }
         }
 
-        let mut ready: VecDeque<String> = indegree
+        let mut sorted_ready: Vec<String> = indegree
             .iter()
             .filter(|(_, deg)| **deg == 0)
             .map(|(n, _)| n.clone())
             .collect();
+        sorted_ready.sort();
+        let mut ready: VecDeque<String> = sorted_ready.into();
 
         let mut order = Vec::new();
         while let Some(name) = ready.pop_front() {
             order.push(name.clone());
             if let Some(ds) = dependents.get(&name) {
+                let mut next_ready = Vec::new();
                 for d in ds {
                     let deg = indegree.get_mut(d).unwrap();
                     *deg -= 1;
                     if *deg == 0 {
-                        ready.push_back(d.clone());
+                        next_ready.push(d.clone());
                     }
+                }
+                next_ready.sort();
+                for n in next_ready {
+                    ready.push_back(n);
                 }
             }
         }
@@ -195,6 +442,7 @@ mod tests {
                         .map(|s| DependencySpec::Simple(s.to_string()))
                         .collect(),
                     env: HashMap::new(),
+                    env_file: None,
                     healthcheck: None,
                     restart_policy: None,
                     stop_grace_period_ms: None,
@@ -249,6 +497,62 @@ mod tests {
     }
 
     #[test]
+    fn multi_node_cycle_is_an_error() {
+        let cfg = make_config(&[
+            ("a", "echo a", &["b"]),
+            ("b", "echo b", &["c"]),
+            ("c", "echo c", &["a"]),
+        ]);
+        let errors = cfg.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("Dependency cycle")),
+            "Expected multi-node cycle error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
+    fn invalid_restart_policy_and_empty_healthcheck_are_errors() {
+        let yaml = r#"
+groups:
+  bad_rp:
+    cmd: "sleep 1"
+    restart_policy:
+      condition: sometimes
+  bad_hc:
+    cmd: "sleep 1"
+    healthcheck:
+      interval_ms: 0
+      timeout_ms: 0
+"#;
+        let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
+        let errors = cfg.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("restart_policy.condition"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("healthcheck must specify"))
+        );
+        assert!(errors.iter().any(|e| e.contains("interval_ms")));
+        assert!(errors.iter().any(|e| e.contains("timeout_ms")));
+    }
+
+    #[test]
+    fn unsafe_group_name_is_rejected() {
+        let cfg = make_config(&[("../escape", "echo hi", &[])]);
+        let errors = cfg.validate();
+        assert!(
+            errors.iter().any(|e| e.contains("invalid name")),
+            "Expected invalid name error, got: {:?}",
+            errors
+        );
+    }
+
+    #[test]
     fn multiple_errors_are_all_reported() {
         let cfg = make_config(&[
             ("broken_cmd", "", &[]),
@@ -297,12 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_v2_fates_yaml_with_services_and_healthcheck() {
+    fn parses_both_dependency_syntaxes_and_env_file() {
         let yaml = r#"
 version: "2"
 services:
   database:
     command: "postgres -D /data"
+    env_file: ".env"
     healthcheck:
       tcp: "127.0.0.1:5432"
       interval_ms: 100
@@ -312,24 +617,45 @@ services:
       max_retries: 3
   api:
     command: "uvicorn app:main"
+    env_file:
+      - ".env.base"
+      - ".env.local"
     depends_on:
       - database: healthy
+  worker:
+    command: "celery worker"
+    depends:
+      - name: database
+        condition: healthy
+      - api
 "#;
         let cfg: Config = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(cfg.version.as_deref(), Some("2"));
-        assert!(cfg.groups.contains_key("database"));
-        assert!(cfg.groups.contains_key("api"));
-
-        let db = &cfg.groups["database"];
-        assert_eq!(db.cmd, "postgres -D /data");
-        assert!(db.healthcheck.is_some());
-        assert_eq!(
-            db.healthcheck.as_ref().unwrap().tcp.as_deref(),
-            Some("127.0.0.1:5432")
-        );
+        assert!(cfg.validate().is_empty());
 
         let api = &cfg.groups["api"];
         assert_eq!(api.depends_names(), vec!["database"]);
         assert!(api.requires_healthy("database"));
+
+        let worker = &cfg.groups["worker"];
+        assert_eq!(worker.depends_names(), vec!["database", "api"]);
+        assert!(worker.requires_healthy("database"));
+        assert!(!worker.requires_healthy("api"));
+    }
+
+    #[test]
+    fn parse_env_file_handles_comments_exports_and_quotes() {
+        let content = r#"
+# comment line
+FOO=bar
+export BAZ="hello world"
+SINGLE='quoted val'
+EMPTY=
+"#;
+        let parsed = parse_env_file(content);
+        assert_eq!(parsed.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(parsed.get("BAZ").map(String::as_str), Some("hello world"));
+        assert_eq!(parsed.get("SINGLE").map(String::as_str), Some("quoted val"));
+        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
     }
 }

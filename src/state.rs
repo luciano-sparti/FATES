@@ -1,5 +1,7 @@
 use crate::error::Error;
 use nix::fcntl::{Flock, FlockArg};
+use nix::sys::signal;
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -21,6 +23,15 @@ pub struct ProcessState {
     #[serde(default)]
     pub args: Vec<String>,
     pub cwd: Option<String>,
+    /// PID of the background `fates __supervise` process when a restart policy is active.
+    #[serde(default)]
+    pub supervisor_pid: Option<u32>,
+    /// Number of times the supervisor has restarted this process.
+    #[serde(default)]
+    pub restart_count: u32,
+    /// Last observed exit code (or negative signal number) when supervised.
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
 }
 
 /// An exclusive advisory lock guarding read-modify-write access to the state
@@ -60,13 +71,32 @@ impl StateLock {
     }
 }
 
+/// Sanitizes a group name into a safe filename stem so log paths can never
+/// traverse outside `state_dir`.
+fn sanitize_log_stem(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch == '/' || ch == '\\' || ch == '\0' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out.replace("..", "_");
+    if out.is_empty() || out == "." {
+        "_".to_string()
+    } else {
+        out
+    }
+}
+
 impl State {
     pub fn state_file(dir: &Path) -> PathBuf {
         dir.join("state.json")
     }
 
     pub fn log_file(dir: &Path, name: &str) -> PathBuf {
-        dir.join(format!("{}.log", name))
+        dir.join(format!("{}.log", sanitize_log_stem(name)))
     }
 
     pub fn load(dir: &Path) -> Self {
@@ -103,19 +133,56 @@ impl State {
     }
 }
 
+/// Returns `true` if `/proc/<pid>/stat` indicates a zombie (`Z`) or dead (`X`) process.
+pub fn is_zombie(pid: u32) -> bool {
+    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+    let Ok(stat) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) else {
+        return false;
+    };
+    matches!(after_comm.as_bytes().first(), Some(b'Z' | b'X'))
+}
+
+/// Returns `true` if `pid` exists and is not a zombie.
+pub fn pid_is_running(pid: u32) -> bool {
+    signal::kill(Pid::from_raw(pid as i32), None).is_ok() && !is_zombie(pid)
+}
+
+/// Returns `true` if `pid` is a live `fates __supervise <name>` process.
+pub fn supervisor_is_alive(pid: u32, name: &str) -> bool {
+    if !pid_is_running(pid) {
+        return false;
+    }
+    let proc_root = Path::new("/proc");
+    if !proc_root.exists() {
+        return true;
+    }
+    let Ok(data) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+        return false;
+    };
+    let parts: Vec<&[u8]> = data.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    parts.contains(&b"__supervise".as_slice()) && parts.contains(&name.as_bytes())
+}
+
 /// Returns `true` when we can positively determine that `pid` no longer refers
-/// to a process launched with `args` — the process is gone, or its PID has
-/// been reused by an unrelated process (verified against `/proc/<pid>/cmdline`).
+/// to a running process launched with `args` — the process is gone, a zombie,
+/// or its PID has been reused by an unrelated process (verified against
+/// `/proc/<pid>/cmdline`).
 ///
-/// On platforms without `/proc` (identity cannot be verified) this returns
-/// `false`, so callers fall back to trusting the PID as before.
+/// On platforms without `/proc` (such as macOS), falls back to a POSIX `kill(pid, 0)`
+/// liveness check so exited processes are still detected.
 pub fn pid_is_stale(pid: u32, args: &[String]) -> bool {
     if args.is_empty() {
         return true;
     }
     let proc_root = Path::new("/proc");
     if !proc_root.exists() {
-        return false;
+        return signal::kill(Pid::from_raw(pid as i32), None).is_err();
+    }
+    if is_zombie(pid) {
+        return true;
     }
     let Ok(data) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
         return true;
@@ -180,5 +247,13 @@ mod tests {
     #[test]
     fn empty_args_are_stale() {
         assert!(pid_is_stale(1234, &[]));
+    }
+
+    #[test]
+    fn log_file_sanitizes_traversal_attempts() {
+        let dir = Path::new("/tmp/fates-safe");
+        let p = State::log_file(dir, "../../etc/passwd");
+        assert_eq!(p.parent(), Some(dir));
+        assert!(!p.to_string_lossy().contains(".."));
     }
 }

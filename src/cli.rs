@@ -76,6 +76,14 @@ pub enum Commands {
     Omen {
         /// The name of the process group
         name: String,
+
+        /// Emit machine-readable JSON instead of the text report
+        #[arg(long)]
+        json: bool,
+
+        /// Number of recent log lines to include (0 to omit)
+        #[arg(long, short, default_value_t = 5)]
+        tail: usize,
     },
     /// Print captured logs for a process group (or all active groups if omitted)
     #[command(visible_alias = "log")]
@@ -84,7 +92,7 @@ pub enum Commands {
         name: Option<String>,
 
         /// Stream all active process groups
-        #[arg(long)]
+        #[arg(long, short = 'a')]
         all: bool,
 
         /// Number of lines to show from the end (default: all)
@@ -94,6 +102,42 @@ pub enum Commands {
         /// Keep following the log as it grows (like `tail -f`)
         #[arg(long, short)]
         follow: bool,
+    },
+    /// Validate fates.yaml and display the resolved startup order
+    #[command(visible_alias = "validate")]
+    Check {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove registered process group(s) from state
+    #[command(visible_alias = "rm")]
+    Unspin {
+        /// The name of the process group (omit with --all or --stopped)
+        #[arg(required_unless_present_any = ["all", "stopped"])]
+        name: Option<String>,
+
+        /// Remove all registered process groups
+        #[arg(long)]
+        all: bool,
+
+        /// Remove all stopped process groups
+        #[arg(long)]
+        stopped: bool,
+
+        /// Stop running groups forcefully before removing them
+        #[arg(long)]
+        force: bool,
+
+        /// Also delete captured log files and rotated backups
+        #[arg(long)]
+        logs: bool,
+    },
+    /// Internal supervisor loop for services with restart_policy
+    #[command(name = "__supervise", hide = true)]
+    Supervise {
+        /// The name of the process group to supervise
+        name: String,
     },
     /// Wait for a process group to stop, then exit (useful in scripts)
     Wait {

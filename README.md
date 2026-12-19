@@ -42,8 +42,10 @@ No `tmux` panes to juggle. No shell scripts to maintain. Just a `fates.yaml` and
 - ▶️ **Three verbs** — `spin` to register, `draw` to run, `cut` to stop. That's the whole vocabulary.
 - 🪢 **Dependency-aware** — `draw --all` brings your stack up in dependency order; `cut --all` tears it down safely.
 - 🩺 **Health checks & readiness** — verify TCP, HTTP, or custom commands before starting dependent services (`condition: healthy`).
-- 🔁 **Supervisor auto-restart** — automatic process revival on failure with configurable exponential backoff and jitter.
+- 🔁 **Supervisor auto-restart** — automatic process revival on failure (`on_failure` / `always`) with capped exponential backoff and graceful shutdown propagation.
+- ✅ **Config validation & `.env` files** — `fates check` statically detects dependency cycles, bad policies, and missing files; `env_file` loads `.env` files cleanly.
 - 📜 **Interleaved streaming logs** — follow multi-service logs across your entire active stack in real time (`fates logs -a -f`).
+- 🧹 **State hygiene** — `fates unspin` (`rm`) prunes stopped groups and optional log files cleanly.
 - 📊 **Live dashboard** — `loom` shows every process's status, CPU, memory, and uptime at a glance, with an interactive `--watch` mode.
 - 🗂️ **Captured logs** — every group's output is saved, so you always have an audit trail.
 - 🔒 **Crash-safe state** — atomic writes and file locks mean concurrent runs and crashes never corrupt your state.
@@ -72,7 +74,8 @@ Running a local dev stack or a CI environment means managing several processes a
 FATES replaces that with:
 
 - **A declarative config** (`fates.yaml`) that defines what runs and in what order.
-- **A persistent state file** (`/tmp/fates/state.json`) so every command knows what's already running.- **Captured logs** per-service, so you always have an audit trail even for background processes.
+- **A persistent state file** (`/tmp/fates/state.json`) so every command knows what's already running.
+- **Captured logs** per-service, so you always have an audit trail even for background processes.
 - **A one-line dashboard** (`loom`) that gives you the status of your entire stack at a glance.
 
 ---
@@ -186,21 +189,24 @@ groups:
     cwd: <working directory>       # Optional. Defaults to the directory where fates is invoked.
     depends:                       # Optional. Other groups this one depends on.
       - <name>                     # Simple dependency
-      - name: <name>               # Advanced dependency
+      - <name>: healthy            # Shorthand conditional dependency
+      - name: <name>               # Detailed conditional dependency
         condition: healthy         # Wait for upstream healthcheck to pass before starting
-    env:                           # Optional. Environment variables for the process.
+    env_file: ".env"               # Optional. Single path or list of .env files (relative to config)
+    env:                           # Optional. Inline environment variables (overrides env_file)
       <VAR>: <value>
     healthcheck:                   # Optional. Proactive health probe.
       tcp: "127.0.0.1:5432"        # TCP address to probe (or http / exec_cmd)
       # http: "http://127.0.0.1:8080/health"
       # exec_cmd: "pg_isready"
-      interval_ms: 1000            # Delay between probes (default: 1000)
+      interval_ms: 500             # Delay between probes (default: 500)
       timeout_ms: 2000             # Probe timeout (default: 2000)
-      retries: 15                  # Maximum attempts before failing (default: 10)
+      retries: 10                  # Maximum attempts before failing (default: 10)
     restart_policy:                # Optional. Supervisor auto-restart behavior.
-      condition: on_failure        # "always" | "on_failure" | "never" (default)
-      max_retries: 5               # Maximum restart attempts (default: 3)
-      backoff_ms: 500              # Base backoff in ms with jitter (default: 500)
+      condition: on_failure        # "always" | "on_failure" (default) | "never"
+      max_retries: 5               # Maximum restart attempts (default: 5)
+      backoff_ms: 1000             # Base exponential backoff in ms, capped at 30s (default: 1000)
+    stop_grace_period_ms: 5000     # Optional. Graceful SIGTERM wait before SIGKILL (default: 5000)
 ```
 
 `cmd` supports shell-style quoting (single quotes, double quotes, backslashes). `$VAR` / `${VAR}` references in `cmd` and `cwd` are expanded from the process environment, with the group's `env:` block taking precedence; unset variables expand to empty. A leading `~` in `cmd` or `cwd` is expanded to your home directory.
@@ -214,11 +220,15 @@ fates init
 
 ### Validation Rules
 
-FATES validates your config on every `spin` and every `draw --all`. It will refuse to register a group if:
+Run `fates check` (alias `fates validate`) at any time to verify `fates.yaml` and print the resolved startup order. FATES also validates your config on every `spin` and every `draw --all`. It rejects configs if:
 
+- A group name is empty or contains path separators (`/` / `\`) or `..`.
 - `cmd` is empty or whitespace-only.
 - A group in `depends` is not defined elsewhere in the config.
-- A group lists itself as a dependency.
+- A group depends on itself or participates in a multi-node dependency cycle.
+- `restart_policy.condition` is not `always`, `on_failure`, or `never`.
+- A `healthcheck` specifies no probe (`tcp`/`http`/`exec_cmd`) or sets `interval_ms`/`timeout_ms` to `0`.
+- A referenced `env_file` does not exist.
 
 ---
 
@@ -233,10 +243,12 @@ The three core verbs are named for the Moirai: **`spin`** (Clotho, who begins), 
 | `spin` | Register a process group (declares intent, doesn't start) | `register` |
 | `draw` | Start / resume a process group in the background | `start` |
 | `cut` | Gracefully (or forcefully) stop a process group | `stop` |
+| `unspin` | Remove stopped (or `--force` running) group(s) from state & optional logs | `rm` |
+| `check` | Validate `fates.yaml` and print the resolved startup order | `validate` |
 | `loom` | One-line dashboard of all groups | `status` |
 | `weave` | ASCII dependency tree of a group | `tree` |
-| `omen` | Inspect a group's lifecycle, logs, resources | `info` |
-| `logs` | Print a group's captured output | `log` |
+| `omen` | Inspect a group's lifecycle, health, restarts, logs, resources (`--json`) | `info` |
+| `logs` | Print or stream captured output (`-a` for all, `-f` to follow) | `log` |
 | `wait` | Block until a group's process exits | — |
 | `reel` | Rotate a group's log file (copy + truncate) | `rotate` |
 | `respin` | Stop a group if running, then start it fresh | `restart` |
@@ -308,7 +320,9 @@ tail -f /tmp/fates/postgres.log
 
 # Or use fates itself
 fates logs postgres --tail 50
-```---
+```
+
+---
 
 ### `fates cut <name> [--force]` / `fates cut --all [--force]`
 
@@ -458,12 +472,13 @@ Useful for understanding startup order in complex stacks. FATES will detect and 
 
 ---
 
-### `fates omen <name>`
+### `fates omen <name> [--json] [--tail <n>]`
 
-**Inspect a single process group** in detail. Shows configuration and real-time resource usage pulled directly from the OS.
+**Inspect a single process group** in detail. Shows configuration, live healthcheck status, restart supervisor counters, dependencies, real-time OS resource usage, and recent log lines (`--tail 5` by default). Pass `--json` for structured output.
 
 ```bash
 fates omen api
+fates omen api --json --tail 10
 ```
 
 ```

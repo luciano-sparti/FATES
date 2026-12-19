@@ -22,7 +22,7 @@ fn main() {
         Commands::Cut { name, force, .. } => commands::cut(name, force, &cfg, &state_dir),
         Commands::Loom { json, watch } => commands::loom(json, watch, &state_dir),
         Commands::Weave { name } => commands::weave(name, &cfg),
-        Commands::Omen { name } => commands::omen(name, &state_dir),
+        Commands::Omen { name, json, tail } => commands::omen(name, json, tail, &cfg, &state_dir),
         Commands::Logs {
             name,
             all,
@@ -38,6 +38,15 @@ fn main() {
         }
         Commands::Reel { name, keep } => commands::reel(name, keep, &state_dir),
         Commands::Respin { name, force, .. } => commands::respin(name, force, &cfg, &state_dir),
+        Commands::Check { json } => commands::check(&cfg, json),
+        Commands::Unspin {
+            name,
+            all,
+            stopped,
+            force,
+            logs,
+        } => commands::unspin(name, all, stopped, force, logs, &cfg, &state_dir),
+        Commands::Supervise { name } => commands::supervise(name, &cfg, &state_dir),
     };
 
     if let Err(e) = result {
